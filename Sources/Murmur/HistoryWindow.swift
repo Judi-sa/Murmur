@@ -42,19 +42,43 @@ final class HistoryStore: ObservableObject {
         failures = Self.countFailures()
     }
 
-    /// Enregistre une correction et renvoie le message à afficher sous l'éditeur.
-    func save(_ entry: HistoryEntry, text: String) -> String {
-        guard let id = entry.id else { return "Entrée introuvable" }
+    /// Une règle à valider, et le nombre d'autres dictées qu'elle aurait changées.
+    struct Proposal: Identifiable {
+        let item: LearnedCorrection
+        let otherUses: Int
+        var id: String { item.id }
+    }
+
+    /// Enregistre une correction. Renvoie le message à afficher sous l'éditeur et les règles à valider.
+    func save(_ entry: HistoryEntry, text: String) -> (message: String, proposals: [Proposal]) {
+        guard let id = entry.id else { return ("Entrée introuvable", []) }
         let shown = entry.shown
-        guard text != shown else { return "Aucune modification" }
+        guard text != shown else { return ("Aucune modification", []) }
         let touched = Learning.record(original: shown, edited: text, threshold: threshold)
-        guard History.update(id: id, edited: text) else { return "Cette dictée n'est plus dans l'historique" }
+        guard History.update(id: id, edited: text) else { return ("Cette dictée n'est plus dans l'historique", []) }
         reload()
-        if touched.isEmpty { return "Correction enregistrée (aucun mot remplacé à apprendre)" }
-        return touched.map { c in
-            c.applied ? "« \(c.wrong) » → « \(c.right) » : appris, appliqué désormais"
-                      : "« \(c.wrong) » → « \(c.right) » : \(c.count)/\(threshold)"
-        }.joined(separator: "\n")
+        if touched.isEmpty { return ("Correction enregistrée (aucun mot remplacé à apprendre)", []) }
+        let applied = touched.filter(\.applied)
+            .map { "« \($0.wrong) » → « \($0.right) » : appris, appliqué désormais" }
+        let proposals = touched.filter { !$0.applied && $0.ignored != true }
+            .map { Proposal(item: $0, otherUses: otherUses(of: $0.wrong, except: entry.uid)) }
+        return ((["Correction enregistrée"] + applied).joined(separator: "\n"), proposals)
+    }
+
+    /// Un mot courant (« skills ») se corrige une fois sans mériter une règle : ce nombre le montre.
+    private func otherUses(of wrong: String, except uid: String) -> Int {
+        let keys = TextMatch.words(wrong).map(\.key)
+        return entries.filter { $0.uid != uid && TextMatch.contains(keys, in: $0.shown) }.count
+    }
+
+    func approve(_ item: LearnedCorrection) -> Bool {
+        defer { reload() }
+        return Learning.approve(item)
+    }
+
+    func ignore(_ item: LearnedCorrection) {
+        Learning.ignore(item)
+        reload()
     }
 
     func forget(_ item: LearnedCorrection) {
@@ -162,6 +186,7 @@ private struct EntryEditor: View {
     let entry: HistoryEntry
     @State private var draft = ""
     @State private var message = ""
+    @State private var proposals: [HistoryStore.Proposal] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -172,7 +197,7 @@ private struct EntryEditor: View {
             }
             .font(.caption).foregroundColor(.secondary)
 
-            Text("Corrige le texte ci-dessous. Un mot corrigé \(store.threshold) fois de la même façon est appris : Murmur l'écrira ensuite toujours ainsi.")
+            Text("Corrige le texte ci-dessous. Pour chaque mot remplacé, Murmur te propose ensuite d'en faire une règle permanente.")
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
 
             TextEditor(text: $draft)
@@ -180,7 +205,9 @@ private struct EntryEditor: View {
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
 
             HStack {
-                Button("Enregistrer la correction") { message = store.save(entry, text: draft) }
+                Button("Enregistrer la correction") {
+                    (message, proposals) = store.save(entry, text: draft)
+                }
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(draft == entry.shown)
                 Button("Annuler les modifications") { draft = entry.shown; message = "" }
@@ -195,6 +222,19 @@ private struct EntryEditor: View {
             if !message.isEmpty {
                 Text(message).font(.callout).foregroundColor(.accentColor).fixedSize(horizontal: false, vertical: true)
             }
+            ForEach(proposals) { p in
+                ProposalRow(proposal: p,
+                            onApprove: {
+                                message = store.approve(p.item)
+                                    ? "« \(p.item.wrong) » → « \(p.item.right) » : appliqué dès la prochaine dictée"
+                                    : "Impossible d'écrire dans vocabulary.txt"
+                                proposals.removeAll { $0.id == p.id }
+                            },
+                            onIgnore: {
+                                store.ignore(p.item)
+                                proposals.removeAll { $0.id == p.id }
+                            })
+            }
             DisclosureGroup("Transcription brute") {
                 Text(entry.raw).font(.callout).foregroundColor(.secondary).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -206,12 +246,41 @@ private struct EntryEditor: View {
     }
 }
 
+private struct ProposalRow: View {
+    let proposal: HistoryStore.Proposal
+    let onApprove: () -> Void
+    let onIgnore: () -> Void
+
+    private var impact: String {
+        switch proposal.otherUses {
+        case 0: return "Absent de tes autres dictées."
+        case 1: return "Présent dans 1 autre dictée."
+        default: return "Présent dans \(proposal.otherUses) autres dictées : vérifie que ce n'est pas un mot courant."
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Toujours écrire « \(proposal.item.right) » au lieu de « \(proposal.item.wrong) » ?")
+                    .font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Text(impact).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Toujours", action: onApprove).buttonStyle(.borderedProminent)
+            Button("Non", action: onIgnore)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.1)))
+    }
+}
+
 private struct LearnedTab: View {
     @ObservedObject var store: HistoryStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Chaque mot que tu corriges dans l'onglet Dictées est compté. À \(store.threshold) corrections identiques, la règle entre dans vocabulary.txt et s'applique à chaque dictée.")
+            Text("Les mots que tu as corrigés dans l'onglet Dictées. « Appliquer » ajoute la règle à vocabulary.txt pour toutes les prochaines dictées. Sans réponse de ta part, une règle s'applique seule à \(store.threshold) corrections identiques.")
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             if store.learned.isEmpty {
                 Text("Aucune correction pour l'instant.").foregroundColor(.secondary)
@@ -226,7 +295,9 @@ private struct LearnedTab: View {
                         if c.applied {
                             Label("Appliquée", systemImage: "checkmark.circle.fill").foregroundColor(.green)
                         } else {
-                            Text("\(c.count)/\(store.threshold)").monospacedDigit().foregroundColor(.orange)
+                            Text(c.ignored == true ? "Refusée" : "\(c.count)/\(store.threshold)").monospacedDigit()
+                                .foregroundColor(c.ignored == true ? .secondary : .orange)
+                            Button("Appliquer") { _ = store.approve(c) }
                         }
                         Button("Oublier") { store.forget(c) }
                     }

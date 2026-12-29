@@ -4,7 +4,14 @@ struct MurmurError: LocalizedError {
     let message: String
     /// Code HTTP quand l'erreur vient d'une API, 0 sinon.
     var status = 0
-    init(_ message: String, status: Int = 0) { self.message = message; self.status = status }
+    /// Limite de requêtes atteinte (429) : délai annoncé par l'API avant de pouvoir réessayer.
+    var retryAfter: Double?
+    init(_ message: String, status: Int = 0, retryAfter: Double? = nil) {
+        self.message = message
+        self.status = status
+        self.retryAfter = retryAfter
+    }
+    var isRateLimit: Bool { status == 429 }
     var errorDescription: String? { message }
 }
 
@@ -26,10 +33,12 @@ enum Transcriber {
     /// différer du fournisseur configuré quand l'API est tombée et que le repli local a pris le relais.
     /// `previousText` : fin du morceau précédent, pour les dictées découpées en morceaux.
     /// `onFallback` : appelé au moment du basculement vers le local, pour prévenir l'utilisateur.
+    /// `onWait` : appelé avec le nombre de secondes quand il faut attendre la fin d'une limite de requêtes.
     static func transcribe(_ wav: URL, cfg: Config.Transcription, env: [String: String],
                            vocabulary: Vocabulary = .empty, previousText: String = "",
                            allowFallback: Bool = true,
-                           onFallback: (() async -> Void)? = nil) async throws -> (text: String, provider: String) {
+                           onFallback: (() async -> Void)? = nil,
+                           onWait: ((Double) async -> Void)? = nil) async throws -> (text: String, provider: String) {
         let provider = resolvedProvider(cfg, env: env)
         let prompt = whisperPrompt(cfg: cfg, vocabulary: vocabulary, previousText: previousText)
         let raw: String
@@ -38,7 +47,7 @@ enum Transcriber {
             raw = try await local(wav, cfg: cfg, prompt: prompt)
         case "groq", "openai":
             do {
-                raw = try await apiWithRetry(wav, provider: provider, cfg: cfg, env: env, prompt: prompt)
+                raw = try await apiWithRetry(wav, provider: provider, cfg: cfg, env: env, prompt: prompt, onWait: onWait)
             } catch {
                 guard allowFallback, cfg.fallbackToLocal, isTransient(error), !Task.isCancelled,
                       localAvailable(cfg) else { throw error }
@@ -84,8 +93,13 @@ enum Transcriber {
         return (error as NSError).domain == NSPOSIXErrorDomain
     }
 
+    /// Attente la plus longue acceptée quand la limite de requêtes est atteinte. Au-delà (quota du
+    /// jour épuisé, par exemple), le repli local est plus rapide.
+    static let maxRateLimitWait = 12.0
+
     private static func apiWithRetry(_ wav: URL, provider: String, cfg: Config.Transcription,
-                                     env: [String: String], prompt: String) async throws -> String {
+                                     env: [String: String], prompt: String,
+                                     onWait: ((Double) async -> Void)?) async throws -> String {
         let isGroq = provider == "groq"
         let keyName = isGroq ? "GROQ_API_KEY" : "OPENAI_API_KEY"
         guard let key = env[keyName] else { throw MurmurError("\(keyName) absente du .env") }
@@ -94,6 +108,11 @@ enum Transcriber {
         let model = isGroq ? cfg.groqModel : cfg.openaiModel
         do {
             return try await api(wav, endpoint: endpoint, key: key, model: model, cfg: cfg, prompt: prompt)
+        } catch let error as MurmurError where error.isRateLimit {
+            return try await afterRateLimit(error, model: model, fallbackModel: isGroq ? cfg.groqFallbackModel : "",
+                                            onWait: onWait) {
+                try await api(wav, endpoint: endpoint, key: key, model: $0, cfg: cfg, prompt: prompt)
+            }
         } catch {
             // Hors ligne, une seconde tentative immédiate n'a aucune chance : on passe au repli.
             let offline = (error as? URLError)?.code == .notConnectedToInternet
@@ -101,6 +120,34 @@ enum Transcriber {
             Log.write("Transcription \(provider) : \(error.localizedDescription), nouvelle tentative")
             return try await api(wav, endpoint: endpoint, key: key, model: model, cfg: cfg, prompt: prompt)
         }
+    }
+
+    /// Limite de requêtes atteinte : réessayer aussitôt échouerait à l'identique. Le modèle de
+    /// secours, qui a son propre compteur, répond sans attendre ; s'il est limité lui aussi, on
+    /// patiente le temps annoncé par l'API, puis on retente une fois.
+    private static func afterRateLimit(_ first: MurmurError, model: String, fallbackModel: String,
+                                       onWait: ((Double) async -> Void)?,
+                                       call: (String) async throws -> String) async throws -> String {
+        var limit = first
+        var next = model
+        if !fallbackModel.isEmpty && fallbackModel != model {
+            Log.write("Limite de requêtes atteinte sur \(model), passage à \(fallbackModel)")
+            do {
+                return try await call(fallbackModel)
+            } catch let error as MurmurError where error.isRateLimit {
+                // Le premier des deux modèles à se libérer sera le bon.
+                if (error.retryAfter ?? .infinity) < (first.retryAfter ?? .infinity) {
+                    limit = error
+                    next = fallbackModel
+                }
+            }
+        }
+        let wait = (limit.retryAfter ?? 6) + 0.3
+        guard wait <= maxRateLimitWait else { throw limit }
+        Log.write(String(format: "Limite de requêtes atteinte, nouvelle tentative dans %.1f s", wait))
+        await onWait?(wait)
+        try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        return try await call(next)
     }
 
     /// Génériques de sous-titres appris par Whisper sur les vidéos : il les « entend » dans le
@@ -241,7 +288,8 @@ enum Transcriber {
 }
 
 enum HTTP {
-    static let session: URLSession = {
+    /// Modifiable pour que les tests puissent simuler les réponses de l'API.
+    static var session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil
         c.httpCookieStorage = nil
@@ -251,6 +299,12 @@ enum HTTP {
     static func json(_ req: URLRequest) async throws -> [String: Any] {
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 429 {
+            let wait = retryDelay(header: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"),
+                                  body: String(decoding: data.prefix(2000), as: UTF8.self))
+            let hint = wait.map { String(format: ", libre dans %.0f s", $0.rounded(.up)) } ?? ""
+            throw MurmurError("Limite de requêtes atteinte\(hint)", status: status, retryAfter: wait)
+        }
         guard (200..<300).contains(status) else {
             let snippet = String(decoding: data.prefix(300), as: UTF8.self)
             throw MurmurError("HTTP \(status) de \(req.url?.host ?? "l'API") : \(snippet)", status: status)
@@ -259,5 +313,18 @@ enum HTTP {
             throw MurmurError("Réponse inattendue de \(req.url?.host ?? "l'API")")
         }
         return obj
+    }
+
+    /// Délai avant de réessayer : en-tête Retry-After, sinon la phrase de Groq
+    /// (« Please try again in 6s », « 1m30.5s », « 750ms »). nil si l'API n'en dit rien.
+    static func retryDelay(header: String?, body: String) -> Double? {
+        if let header, let s = Double(header.trimmingCharacters(in: .whitespaces)), s >= 0 { return s }
+        let pattern = #"try again in (?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)(ms|s))?"#
+        guard let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let m = re.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)) else { return nil }
+        func group(_ i: Int) -> String? { Range(m.range(at: i), in: body).map { String(body[$0]) } }
+        guard group(1) != nil || group(2) != nil || group(3) != nil else { return nil }
+        let seconds = (group(3).flatMap(Double.init) ?? 0) * (group(4)?.lowercased() == "ms" ? 0.001 : 1)
+        return (group(1).flatMap(Double.init) ?? 0) * 3600 + (group(2).flatMap(Double.init) ?? 0) * 60 + seconds
     }
 }

@@ -86,20 +86,32 @@ enum Cleaner {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let model = isGroq ? (groqModel ?? cfg.groqModel) : cfg.openaiModel
-            var payload: [String: Any] = [
-                "model": model,
-                "max_completion_tokens": maxTokens,
-                "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
-            ]
-            // Les modèles à raisonnement dépensent le budget de tokens avant d'écrire : sur une dictée
-            // courte le nettoyage revenait vide. L'effort minimal suffit largement pour reponctuer.
-            if model.contains("gpt-oss") || model.contains("qwen") || model.contains("deepseek") {
-                payload["reasoning_effort"] = "low"
+            func send(_ model: String) async throws -> String {
+                var payload: [String: Any] = [
+                    "model": model,
+                    "max_completion_tokens": maxTokens,
+                    "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
+                ]
+                // Les modèles à raisonnement dépensent le budget de tokens avant d'écrire : sur une dictée
+                // courte le nettoyage revenait vide. L'effort minimal suffit largement pour reponctuer.
+                if model.contains("gpt-oss") || model.contains("qwen") || model.contains("deepseek") {
+                    payload["reasoning_effort"] = "low"
+                }
+                req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                let json = try await HTTP.json(req)
+                let choices = json["choices"] as? [[String: Any]] ?? []
+                return (choices.first?["message"] as? [String: Any])?["content"] as? String ?? ""
             }
-            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let json = try await HTTP.json(req)
-            let choices = json["choices"] as? [[String: Any]] ?? []
-            return (choices.first?["message"] as? [String: Any])?["content"] as? String ?? ""
+            do {
+                return try await send(model)
+            } catch let error as MurmurError where error.isRateLimit && isGroq {
+                // La limite se compte par modèle : l'autre répond tout de suite. Le mode commande
+                // utilise déjà le modèle de secours, il se rabat donc sur celui du nettoyage.
+                let other = model == cfg.groqFallbackModel ? cfg.groqModel : cfg.groqFallbackModel
+                guard !other.isEmpty, other != model else { throw error }
+                Log.write("Limite de requêtes atteinte sur \(model), passage à \(other)")
+                return try await send(other)
+            }
 
         default:
             throw MurmurError("cleanup.provider inconnu : \"\(cfg.provider)\"")

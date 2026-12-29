@@ -62,6 +62,9 @@ struct Config: Codable {
         /// Décodage glouton au lieu du beam search : ~3x plus rapide, un peu moins précis.
         var greedy = false
         var groqModel = "whisper-large-v3-turbo"
+        /// Modèle Groq de secours quand la limite de requêtes du premier est atteinte : chez Groq,
+        /// la limite se compte par modèle. Vide = pas de modèle de secours.
+        var groqFallbackModel = "whisper-large-v3"
         var openaiModel = "whisper-1"
         /// Indice de vocabulaire facultatif transmis à Whisper (noms propres, jargon).
         var prompt = ""
@@ -81,6 +84,8 @@ struct Config: Codable {
         var anthropicModel = "claude-haiku-4-5"
         var openaiModel = "gpt-4.1-mini"
         var groqModel = "openai/gpt-oss-20b"
+        /// Modèle Groq de secours quand la limite de requêtes du premier est atteinte. Vide = aucun.
+        var groqFallbackModel = "openai/gpt-oss-120b"
         var timeoutSeconds = 10.0
         /// Vide = prompt intégré. La transcription est ajoutée entre balises <transcript>.
         var systemPrompt = ""
@@ -233,6 +238,7 @@ extension Config.Transcription {
         groqModel = try c.decodeIfPresent(String.self, forKey: .groqModel) ?? d.groqModel
         openaiModel = try c.decodeIfPresent(String.self, forKey: .openaiModel) ?? d.openaiModel
         prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? d.prompt
+        groqFallbackModel = try c.decodeIfPresent(String.self, forKey: .groqFallbackModel) ?? d.groqFallbackModel
         bilingualHint = try c.decodeIfPresent(Bool.self, forKey: .bilingualHint) ?? d.bilingualHint
         fallbackToLocal = try c.decodeIfPresent(Bool.self, forKey: .fallbackToLocal) ?? d.fallbackToLocal
         streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? d.streaming
@@ -249,6 +255,7 @@ extension Config.Cleanup {
         groqModel = try c.decodeIfPresent(String.self, forKey: .groqModel) ?? d.groqModel
         timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? d.timeoutSeconds
         systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? d.systemPrompt
+        groqFallbackModel = try c.decodeIfPresent(String.self, forKey: .groqFallbackModel) ?? d.groqFallbackModel
         commandGroqModel = try c.decodeIfPresent(String.self, forKey: .commandGroqModel) ?? d.commandGroqModel
     }
 }

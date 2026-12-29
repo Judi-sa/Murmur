@@ -326,15 +326,16 @@ final class DictationController {
         let vocab = cfg.vocabulary.enabled ? Vocabulary.load() : .empty
         let transcriptionVocab = cfg.vocabulary.useInTranscription ? vocab : .empty
         let onFallback: () async -> Void = { [weak self] in await self?.showFallback(gen) }
+        let onWait: (Double) async -> Void = { [weak self] in await self?.showWait($0, gen) }
         let started = Date()
         do {
             let transcript: (text: String, provider: String)
             if segments.isEmpty {
                 transcript = try await Transcriber.transcribe(rec.url, cfg: cfg.transcription, env: env,
-                                                              vocabulary: transcriptionVocab, onFallback: onFallback)
+                                                              vocabulary: transcriptionVocab, onFallback: onFallback, onWait: onWait)
             } else {
                 transcript = try await joinSegments(segments, rec: rec, cfg: cfg, env: env,
-                                                    vocabulary: transcriptionVocab, onFallback: onFallback)
+                                                    vocabulary: transcriptionVocab, onFallback: onFallback, onWait: onWait)
             }
             let raw = transcript.text
             let tTranscribe = Date().timeIntervalSince(started)
@@ -411,7 +412,8 @@ final class DictationController {
     /// échec, l'enregistrement complet est retranscrit d'un bloc : on ne colle jamais un texte troué.
     private func joinSegments(_ segments: [Task<String, Error>], rec: AudioRecorder.Recording, cfg: Config,
                               env: [String: String], vocabulary: Vocabulary,
-                              onFallback: @escaping () async -> Void) async throws -> (text: String, provider: String) {
+                              onFallback: @escaping () async -> Void,
+                              onWait: @escaping (Double) async -> Void) async throws -> (text: String, provider: String) {
         do {
             let parts: [String] = try await withTaskCancellationHandler {
                 var parts: [String] = []
@@ -419,7 +421,7 @@ final class DictationController {
                 if let tail = rec.tailURL {
                     parts.append(try await Transcriber.transcribe(tail, cfg: cfg.transcription, env: env,
                                                                   vocabulary: vocabulary, previousText: parts.last ?? "",
-                                                                  allowFallback: false).text)
+                                                                  allowFallback: false, onWait: onWait).text)
                 }
                 return parts
             } onCancel: {
@@ -432,7 +434,7 @@ final class DictationController {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             Log.write("Découpage en échec (\(error.localizedDescription)), transcription d'un bloc")
             return try await Transcriber.transcribe(rec.url, cfg: cfg.transcription, env: env,
-                                                    vocabulary: vocabulary, onFallback: onFallback)
+                                                    vocabulary: vocabulary, onFallback: onFallback, onWait: onWait)
         }
     }
 
@@ -447,7 +449,8 @@ final class DictationController {
                 return
             }
             let instruction = try await Transcriber.transcribe(rec.url, cfg: cfg.transcription, env: env,
-                                                               vocabulary: vocab).text
+                                                               vocabulary: vocab,
+                                                               onWait: { [weak self] in await self?.showWait($0, gen) }).text
             try Task.checkCancellation()
             guard !instruction.isEmpty else {
                 await finish(gen) { $0.pill.flash("Aucune consigne entendue") }
@@ -480,6 +483,12 @@ final class DictationController {
         pill.show(.working("API injoignable : transcription locale"))
     }
 
+    @MainActor
+    private func showWait(_ seconds: Double, _ gen: Int) {
+        guard gen == generation, state == .processing else { return }
+        pill.show(.working("Limite de l'API : reprise dans \(Int(seconds.rounded(.up))) s"))
+    }
+
     /// Colle le texte, ou le laisse dans le presse-papiers quand aucun champ ne peut le recevoir.
     private func deliver(_ text: String, cfg: Config) {
         lastInsertedText = text
@@ -490,7 +499,8 @@ final class DictationController {
             // macOS jette le ⌘V simulé sans erreur : le texte n'arriverait nulle part.
             TextInserter.copyOnly(text)
             if !canPost { CGRequestPostEventAccess() }
-            pill.flash(.notice("Accessibilité à cocher : ⌘V pour coller", symbol: "lock.fill"), seconds: 4)
+            pill.flash(.notice(trusted ? "Envoi de touches bloqué, vois le menu : ⌘V pour coller"
+                                       : "Accessibilité à cocher : ⌘V pour coller", symbol: "lock.fill"), seconds: 4)
             Log.write("Collage impossible (accessibilité \(trusted ? "oui" : "non"), envoi de touches \(canPost ? "oui" : "non")) : dictée copiée dans le presse-papiers")
         } else if TextInserter.hasTextTarget() {
             pill.hide()

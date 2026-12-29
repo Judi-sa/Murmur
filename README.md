@@ -11,7 +11,7 @@ Une app de dictée pour macOS qui fonctionne dans toutes les applications et tou
 - **Pastille flottante :** indique si tu enregistres (`J'écoute` ou `Mains libres` avec un chrono), si la transcription est en cours, ou s'il y a une erreur.
 - **Mode commande :** sélectionne un texte, maintiens **Option droite** et dicte une consigne (« rends ça plus formel », « traduis en anglais ») : la sélection est réécrite sur place.
 - **Raccourcis vocaux :** dis « mon lien Calendly » et le texte associé dans `snippets.txt` est collé tel quel.
-- **Historique et corrections :** une fenêtre pour relire et corriger chaque dictée. Un mot corrigé 3 fois de la même façon est appris et réécrit automatiquement ensuite. Un onglet de statistiques montre les mots dictés, le temps gagné et la latence.
+- **Historique et corrections :** une fenêtre pour relire et corriger chaque dictée. À chaque mot corrigé, Murmur te propose d'en faire une règle permanente, en un clic. Un onglet de statistiques montre les mots dictés, le temps gagné et la latence.
 - **Rien ne se perd :** l'audio d'une dictée qui échoue est gardé (menu « Réessayer »), l'API injoignable bascule sur whisper.cpp, et un texte dicté sans champ actif reste dans le presse-papiers (« Recoller la dernière dictée »).
 - **Longues dictées plus rapides :** avec une API, la dictée est découpée aux pauses et envoyée pendant que tu parles.
 - **Barre de menus :** activer ou désactiver, historique, recoller, réessayer, ouvrir à la connexion, ouvrir le fichier de réglages, le `.env` ou les raccourcis vocaux, recharger les réglages, gérer les autorisations, afficher le journal.
@@ -55,7 +55,9 @@ Murmur revérifie ces autorisations toutes les quelques secondes : pas besoin de
 
 **Si tu utilises la touche `fn` / 🌐 :** va dans **Réglages Système → Clavier** et règle **"Appuyer sur la touche 🌐 pour"** sur **Ne rien faire**. Sinon macOS ouvre le sélecteur d'emojis ou sa propre dictée à chaque relâchement.
 
-**Après une recompilation :** le script signe l'app ad hoc, donc macOS voit chaque nouvelle version comme une app différente. Les anciennes autorisations ne marchent plus, même si elles paraissent activées. Sélectionne Murmur dans Accessibilité et Surveillance de l'entrée, retire-la avec **−**, puis ajoute-la à nouveau. Tu peux aussi tout réinitialiser d'un coup :
+**Pour garder les autorisations d'une version à l'autre**, lance une seule fois `./scripts/setup-signing.sh` avant de compiler. Le script crée une identité de signature propre à ton Mac, dans un trousseau à part (`~/.config/murmur/signing`), et `build-app.sh` l'utilise ensuite tout seul. Il faut réaccorder les autorisations une dernière fois après ce changement. Ne partage jamais ce dossier : une app signée avec cette identité hériterait des autorisations de Murmur.
+
+**Sans cette identité :** le script signe l'app ad hoc, donc macOS voit chaque nouvelle version comme une app différente. Les anciennes autorisations ne marchent plus, même si elles paraissent activées. Sélectionne Murmur dans Accessibilité et Surveillance de l'entrée, retire-la avec **−**, puis ajoute-la à nouveau. Tu peux aussi tout réinitialiser d'un coup :
 
 ```bash
 tccutil reset Accessibility local.murmur.dictation
@@ -63,7 +65,7 @@ tccutil reset ListenEvent local.murmur.dictation
 tccutil reset PostEvent local.murmur.dictation
 ```
 
-Si tu as un certificat de signature de code, définis `MURMUR_SIGN_IDENTITY="Ton identité"` avant de compiler. Les autorisations sont alors conservées d'une version à l'autre.
+Si tu as déjà un certificat de signature de code, définis plutôt `MURMUR_SIGN_IDENTITY="Ton identité"` avant de compiler. Les autorisations sont alors conservées d'une version à l'autre.
 
 ## Clés API (facultatif)
 
@@ -102,6 +104,7 @@ Après modification, clique sur **Recharger les réglages** dans la barre de men
     "shrinkAudioContext": true,   // encode seulement la durée du clip, pas une fenêtre fixe de 30 s (gros gain sur CPU)
     "greedy": false,              // true = décodage plus rapide, un peu moins précis
     "groqModel": "whisper-large-v3-turbo",
+    "groqFallbackModel": "whisper-large-v3", // prend le relais quand la limite de requêtes du premier est atteinte ; "" = aucun
     "openaiModel": "whisper-1",
     "prompt": "",                 // indice de vocabulaire : noms propres, jargon
     "bilingualHint": true,        // en "fr", amorce qui garde les termes anglais en anglais
@@ -114,6 +117,7 @@ Après modification, clique sur **Recharger les réglages** dans la barre de men
     "anthropicModel": "claude-haiku-4-5",
     "openaiModel": "gpt-4.1-mini",
     "groqModel": "openai/gpt-oss-20b",   // modèle de nettoyage ; les Llama ne sont pas ouverts à toutes les clés Groq
+    "groqFallbackModel": "openai/gpt-oss-120b", // relais quand la limite de requêtes est atteinte ; "" = aucun
     "timeoutSeconds": 10,         // au-delà, la transcription brute est collée
     "systemPrompt": "",           // vide = prompt intégré (en français)
     "commandGroqModel": "openai/gpt-oss-120b"  // modèle Groq du mode commande
@@ -176,6 +180,8 @@ Les règles `=>` sont aussi appliquées **directement au texte final**, après l
 
 Le fichier est relu à chaque dictée, pas besoin de redémarrer. Les termes sont soufflés à Whisper (local et API) en complément de `transcription.prompt`, qui reste prioritaire, et tronqués à la limite de 224 tokens de l'initial prompt. Ils sont aussi passés au LLM de nettoyage, avec la consigne de corriger tout mot phonétiquement proche. Fichier absent ou vide : rien ne change.
 
+Astuce : une règle identique des deux côtés (`le cloud => le cloud`) protège une expression que le nettoyage confondrait avec un terme proche du dictionnaire.
+
 ### Profils par application : `appProfiles`
 
 Murmur note quelle application avait le focus **au moment où tu commences à parler** (pas à la fin : la pastille et le collage peuvent déplacer le focus entre-temps) et adapte le nettoyage en conséquence.
@@ -218,8 +224,8 @@ Historique désactivé : le sous-menu le dit et ne propose rien.
 
 Menu **Historique et corrections…** :
 
-- **Dictées :** toutes les dictées, de la plus récente à la plus ancienne, avec recherche et filtre par app. Clique sur une dictée, corrige le texte, puis **Enregistrer la correction** (⌘S). Les mots remplacés sont comptés : à `learnThreshold` corrections identiques (3 par défaut), la règle `erreur => correction` entre dans `vocabulary.txt` et s'applique à chaque dictée suivante. Seuls comptent les remplacements de 1 à 3 mots : un passage largement réécrit est une reformulation, pas une faute à rejouer. La casse seule et le type d'apostrophe ne comptent pas.
-- **Corrections apprises :** chaque correction avec son compteur (`2/3`) ou le statut « Appliquée ». **Oublier** efface le compteur et retire la règle du dictionnaire.
+- **Dictées :** toutes les dictées, de la plus récente à la plus ancienne, avec recherche et filtre par app. Clique sur une dictée, corrige le texte, puis **Enregistrer la correction** (⌘S). Pour chaque mot remplacé, Murmur propose une règle et indique combien d'autres dictées contiennent ce mot : **Toujours** écrit `erreur => correction` dans `vocabulary.txt`, appliquée dès la dictée suivante ; **Non** la refuse pour de bon. Sans réponse, la règle s'applique seule à `learnThreshold` corrections identiques (3 par défaut). Seuls comptent les remplacements de 1 à 3 mots : un passage largement réécrit est une reformulation, pas une faute à rejouer. La casse seule et le type d'apostrophe ne comptent pas.
+- **Corrections apprises :** chaque correction avec son compteur (`2/3`) ou son statut (« Appliquée », « Refusée »). **Appliquer** en fait une règle tout de suite. **Oublier** efface le compteur et retire la règle du dictionnaire.
 - **Statistiques :** mots dictés (au total et aujourd'hui), temps gagné par rapport à une frappe à 40 mots/min, latence médiane et p90, mots par jour sur 14 jours, dictées par app, échecs relevés dans le journal.
 
 Les compteurs vivent dans `~/.config/murmur/corrections.json` (`chmod 600`).
@@ -282,7 +288,7 @@ Mets `"transcription.provider": "local"` et `"cleanup.provider": "none"`. Laisse
 ## Dépannage
 
 - **Rien ne se passe quand tu appuies sur le raccourci :** regarde l'icône de la barre de menus. Si elle affiche ⚠︎, accorde Surveillance de l'entrée. Si tu viens de recompiler, vois **Après une recompilation** plus haut.
-- **Le texte n'est pas collé, mais il est dans le presse-papiers :** accorde Accessibilité (la pastille « Accessibilité à cocher » et l'alerte du menu le confirment ; c'est le cas après chaque recompilation). Si la pastille a affiché « Copié : ⌘V pour coller », Murmur n'a trouvé aucun champ actif : clique dans le champ et colle.
+- **Le texte n'est pas collé, mais il est dans le presse-papiers :** accorde Accessibilité (la pastille « Accessibilité à cocher » et l'alerte du menu le confirment ; c'est le cas après chaque recompilation sans identité de signature). Si elle affiche « Envoi de touches bloqué », Accessibilité est cochée mais macOS refuse encore le ⌘V simulé : lance `tccutil reset PostEvent local.murmur.dictation`, puis quitte et rouvre Murmur. Si la pastille a affiché « Copié : ⌘V pour coller », Murmur n'a trouvé aucun champ actif : clique dans le champ et colle.
 - **Une dictée a échoué :** menu **Réessayer la dernière dictée échouée**.
 - **Tester la transcription sans le raccourci :**
   ```bash
@@ -297,6 +303,7 @@ Mets `"transcription.provider": "local"` et `"cleanup.provider": "none"`. Laisse
 ```
 run.sh                      dépendances, compilation, installation, lancement
 scripts/build-app.sh        construit et signe Murmur.app
+scripts/setup-signing.sh    crée l'identité de signature locale (une fois)
 scripts/download-model.sh   télécharge un modèle ggml
 Sources/Murmur/
   main.swift                point d'entrée + mode test --transcribe

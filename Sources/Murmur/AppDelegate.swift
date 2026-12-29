@@ -138,7 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(disabled(status))
         if enabled && hotkeyError == nil && !(AXIsProcessTrusted() && CGPreflightPostEventAccess()) {
             // Le raccourci marche (Surveillance de l'entrée) mais le collage échouera en silence.
-            let warn = NSMenuItem(title: "⚠︎ Accessibilité non cochée : le texte ne se colle pas. Ouvrir…",
+            let warn = NSMenuItem(title: AXIsProcessTrusted()
+                                    ? "⚠︎ Envoi de touches bloqué : quitte et rouvre Murmur, ou retire-le puis rajoute-le dans Accessibilité. Ouvrir…"
+                                    : "⚠︎ Accessibilité non cochée : le texte ne se colle pas. Ouvrir…",
                                   action: #selector(openPermissions), keyEquivalent: "")
             warn.target = self
             menu.addItem(warn)

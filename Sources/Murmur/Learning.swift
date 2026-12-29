@@ -11,6 +11,9 @@ struct LearnedCorrection: Codable, Identifiable {
     var lastSeen: String
     /// true une fois la règle écrite dans vocabulary.txt.
     var applied: Bool
+    /// true quand la personne a refusé la règle : elle n'est plus proposée ni apprise toute seule.
+    /// Facultatif : les fichiers écrits avant la 1.3 n'ont pas ce champ.
+    var ignored: Bool?
 
     var id: String { Learning.key(wrong, right) }
 }
@@ -18,7 +21,7 @@ struct LearnedCorrection: Codable, Identifiable {
 /// Apprentissage des corrections : ~/.config/murmur/corrections.json.
 ///
 /// Chaque correction enregistrée dans la fenêtre Historique est comparée au texte d'avant. Les mots
-/// remplacés sont comptés ; à la N-ième correction identique (history.learnThreshold, 3 par défaut),
+/// remplacés sont comptés et la règle est proposée tout de suite (`approve`). Sans réponse, à la N-ième correction identique (history.learnThreshold, 3 par défaut),
 /// la règle "erreur => correction" est écrite dans vocabulary.txt, précédée d'un commentaire « # auto ».
 /// Elle s'applique dès la dictée suivante, au prompt comme au texte final (Vocabulary.applyCorrections).
 enum Learning {
@@ -93,7 +96,7 @@ enum Learning {
                 item = LearnedCorrection(wrong: wrong, right: right, count: 1, firstSeen: now, lastSeen: now, applied: false)
                 list.append(item)
             }
-            if !item.applied && item.count >= max(1, threshold) {
+            if !item.applied && item.ignored != true && item.count >= max(1, threshold) {
                 let day = String(now.prefix(10))
                 if Vocabulary.appendRule(wrong: item.wrong, right: item.right, comment: "# auto, appris le \(day)") {
                     item.applied = true
@@ -105,6 +108,35 @@ enum Learning {
         }
         save(list)
         return touched
+    }
+
+    /// La personne accepte la règle : elle s'applique dès la dictée suivante, sans attendre le seuil.
+    /// Une ancienne règle portant sur les mêmes mots est remplacée, la dernière décision fait foi.
+    @discardableResult
+    static func approve(_ item: LearnedCorrection) -> Bool {
+        let wrong = TextMatch.fold(item.wrong)
+        var list = load()
+        for rule in Vocabulary.load().corrections where TextMatch.fold(rule.wrong) == wrong {
+            Vocabulary.removeRule(wrong: rule.wrong, right: rule.right)
+        }
+        for i in list.indices where TextMatch.fold(list[i].wrong) == wrong { list[i].applied = false }
+        let day = String(isoFormatter.string(from: Date()).prefix(10))
+        let written = Vocabulary.appendRule(wrong: item.wrong, right: item.right, comment: "# auto, validé le \(day)")
+        if written, let i = list.firstIndex(where: { $0.id == item.id }) {
+            list[i].applied = true
+            list[i].ignored = nil
+            Log.write("Correction validée et ajoutée au dictionnaire")
+        }
+        save(list)
+        return written
+    }
+
+    /// La personne refuse la règle : la correction reste dans l'historique, sans devenir systématique.
+    static func ignore(_ item: LearnedCorrection) {
+        var list = load()
+        guard let i = list.firstIndex(where: { $0.id == item.id }) else { return }
+        list[i].ignored = true
+        save(list)
     }
 
     /// Oublie une correction : son compteur, et sa règle dans vocabulary.txt si elle y était.

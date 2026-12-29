@@ -153,6 +153,14 @@ enum TextMatch {
         }
     }
 
+    /// La suite de mots `keys` (formes repliées) est-elle présente dans le texte ?
+    static func contains(_ keys: [String], in text: String) -> Bool {
+        guard !keys.isEmpty else { return false }
+        let found = words(text).map(\.key)
+        guard found.count >= keys.count else { return false }
+        return (0...(found.count - keys.count)).contains { Array(found[$0..<($0 + keys.count)]) == keys }
+    }
+
     /// Remplace chaque occurrence de la suite de mots `wrong` (formes repliées) par `right`.
     /// Les mots doivent se suivre, séparés uniquement par des espaces.
     static func replace(_ wrong: [String], with right: String, in text: String) -> String {
