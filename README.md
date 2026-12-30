@@ -4,18 +4,20 @@ Une app de dictée pour macOS qui fonctionne dans toutes les applications et tou
 
 - **Maintenir pour parler :** maintiens le raccourci (par défaut `fn`) pour enregistrer. Relâche pour transcrire et coller.
 - **Mains libres :** double tape sur le raccourci pour enregistrer sans rien tenir. Un tap de plus arrête. La session s'arrête et transcrit toute seule au bout de 5 minutes.
+- **Dictées enchaînées :** commence la suivante sans attendre la fin de la précédente. Les textes arrivent dans l'ordre où tu les as dits.
 - **Échap :** arrête un enregistrement et le jette, ou annule une transcription déjà lancée. Murmur se contente d'observer la touche Échap : l'app dans laquelle tu écris la reçoit toujours.
 - **Reconnaissance vocale :** whisper.cpp tourne sur ton Mac (modèle small ou medium). Tu peux basculer sur l'API Whisper de Groq ou d'OpenAI.
-- **Nettoyage :** un LLM retire les mots de remplissage (euh, ben, genre...) et corrige la ponctuation et les majuscules, avec la typographie française. Si le LLM est désactivé, si tu es hors ligne ou s'il met trop de temps, Murmur colle la transcription brute.
+- **Nettoyage :** un LLM retire les mots de remplissage (euh, ben, genre...) et corrige la ponctuation et les majuscules, avec la typographie française. Sans LLM (aucune clé, hors ligne, délai dépassé), des règles simples retirent quand même les « euh », « ben » et les mots bégayés.
 - **Insertion :** colle le texte avec Cmd-V, ou le tape touche par touche. Par défaut le texte reste dans ton presse-papiers. Un réglage remet ton ancien presse-papiers à la place.
 - **Pastille flottante :** indique si tu enregistres (`J'écoute` ou `Mains libres` avec un chrono), si la transcription est en cours, ou s'il y a une erreur.
 - **Mode commande :** sélectionne un texte, maintiens **Option droite** et dicte une consigne (« rends ça plus formel », « traduis en anglais ») : la sélection est réécrite sur place.
-- **Raccourcis vocaux :** dis « mon lien Calendly » et le texte associé dans `snippets.txt` est collé tel quel.
+- **Raccourcis vocaux :** dis « mon lien de rendez-vous » et le texte associé dans `snippets.txt` est collé tel quel.
 - **Historique et corrections :** une fenêtre pour relire et corriger chaque dictée. À chaque mot corrigé, Murmur te propose d'en faire une règle permanente, en un clic. Un onglet de statistiques montre les mots dictés, le temps gagné et la latence.
 - **Rien ne se perd :** l'audio d'une dictée qui échoue est gardé (menu « Réessayer »), l'API injoignable bascule sur whisper.cpp, et un texte dicté sans champ actif reste dans le presse-papiers (« Recoller la dernière dictée »).
 - **Longues dictées plus rapides :** avec une API, la dictée est découpée aux pauses et envoyée pendant que tu parles.
-- **Barre de menus :** activer ou désactiver, historique, recoller, réessayer, ouvrir à la connexion, ouvrir le fichier de réglages, le `.env` ou les raccourcis vocaux, recharger les réglages, gérer les autorisations, afficher le journal.
-- Aucun compte, aucune télémétrie. Avec le modèle local, rien ne quitte ton Mac. Les appels API n'ont lieu que si tu choisis un fournisseur qui en a besoin.
+- **Barre de menus :** activer ou désactiver, historique, recoller, réessayer, ouvrir à la connexion, réglages, autorisations. Les fichiers et le journal sont dans **Fichiers avancés**.
+- **Fenêtre de réglages :** touches, transcription, clés API, nettoyage, raccourcis vocaux et vocabulaire, sans ouvrir un fichier.
+- Aucun compte, aucune télémétrie. Avec le modèle local et sans nettoyage par IA, rien de ce que tu dis ne quitte ton Mac. Les appels API n'ont lieu que si tu choisis un fournisseur qui en a besoin.
 
 ## Installation
 
@@ -40,6 +42,17 @@ brew install whisper-cpp                 # fournit whisper-cli
 ```
 
 Au premier lancement, Murmur crée `~/.config/murmur/config.json` et `~/.config/murmur/.env`. Une icône de micro apparaît dans la barre de menus.
+
+## Mise à jour
+
+Quand une nouvelle version existe, le menu affiche **Murmur … est disponible**. Rien ne s'installe tout seul. Dans le dossier du projet :
+
+```bash
+git pull
+./run.sh
+```
+
+La vérification lit une fois par jour le numéro de version publié dans ce dépôt, sans envoyer d'information sur toi. `"checkForUpdates": false`, ou la case dans **Réglages… › Général**, la coupe. Un installeur maison peut indiquer ses propres adresses (HTTPS) dans `~/.config/murmur/update.json` : `{ "versionURL": "…", "pageURL": "…" }`.
 
 ## Autorisations à accorder
 
@@ -69,7 +82,7 @@ Si tu as déjà un certificat de signature de code, définis plutôt `MURMUR_SIG
 
 ## Clés API (facultatif)
 
-Modifie `~/.config/murmur/.env`. Murmur le relit à chaque dictée, pas besoin de redémarrer.
+Le plus simple : **Réglages… › Transcription** et **Nettoyage**. Ou modifie `~/.config/murmur/.env`. Murmur le relit à chaque dictée, pas besoin de redémarrer.
 
 ```bash
 GROQ_API_KEY=gsk_...         # API Whisper (rapide)
@@ -81,7 +94,7 @@ Murmur lit aussi un `.env` placé à côté de `Murmur.app`, ainsi que les varia
 
 ## Réglages : `~/.config/murmur/config.json`
 
-Après modification, clique sur **Recharger les réglages** dans la barre de menus. Tu peux n'indiquer que les clés à changer : les autres gardent leur valeur par défaut.
+L'essentiel se règle dans la fenêtre **Réglages…** (⌘,), qui garde intactes les autres clés et tes commentaires. Pour le reste, modifie le fichier, puis clique sur **Fichiers avancés › Recharger les réglages**. Tu peux n'indiquer que les clés à changer : les autres gardent leur valeur par défaut.
 
 ```jsonc
 {
@@ -94,6 +107,7 @@ Après modification, clique sur **Recharger les réglages** dans la barre de men
   "silenceThresholdDb": -45,      // les enregistrements plus faibles sont jetés ("Aucune parole détectée")
   "sounds": true,
   "logTranscripts": false,        // le journal ne contient jamais tes mots, sauf si true
+  "checkForUpdates": true,        // une vérification par jour, rien ne s'installe tout seul
 
   "transcription": {
     "provider": "local",          // local | groq | openai | auto (API si une clé existe, sinon local)
@@ -109,16 +123,20 @@ Après modification, clique sur **Recharger les réglages** dans la barre de men
     "prompt": "",                 // indice de vocabulaire : noms propres, jargon
     "bilingualHint": true,        // en "fr", amorce qui garde les termes anglais en anglais
     "fallbackToLocal": true,      // API injoignable après une nouvelle tentative : whisper.cpp prend le relais
-    "streaming": true             // API seulement : découpe aux pauses et envoie pendant la dictée
+    "streaming": true,            // API seulement : découpe aux pauses et envoie pendant la dictée
+    "keepModelLoaded": true,      // local : garde le modèle en mémoire entre deux dictées (whisper-server)
+    "keepModelLoadedMinutes": 10, // libère cette mémoire après ce temps sans dictée locale
+    "compactModel": true          // local, Mac Intel : modèle compressé, fabriqué une fois sur ton Mac
   },
 
   "cleanup": {
     "provider": "auto",           // auto | anthropic | openai | groq | none
+    "basicCleanup": true,         // sans LLM : retire les « euh », « ben » et les mots bégayés
     "anthropicModel": "claude-haiku-4-5",
     "openaiModel": "gpt-4.1-mini",
     "groqModel": "openai/gpt-oss-20b",   // modèle de nettoyage ; les Llama ne sont pas ouverts à toutes les clés Groq
     "groqFallbackModel": "openai/gpt-oss-120b", // relais quand la limite de requêtes est atteinte ; "" = aucun
-    "timeoutSeconds": 10,         // au-delà, la transcription brute est collée
+    "timeoutSeconds": 10,         // au-delà, le nettoyage de base prend le relais
     "systemPrompt": "",           // vide = prompt intégré (en français)
     "commandGroqModel": "openai/gpt-oss-120b"  // modèle Groq du mode commande
   },
@@ -243,11 +261,11 @@ La sélection est lue par l'accessibilité, ou à défaut par un ⌘C simulé, p
 Une ligne par raccourci, `déclencheur => texte` (`\n` pour un saut de ligne) :
 
 ```
-mon lien calendly => https://calendly.com/ton-lien
+mon lien de rendez-vous => https://cal.com/ton-lien
 ma signature => Bien cordialement,\nPrénom Nom
 ```
 
-Quand la dictée entière est un déclencheur, éventuellement précédé de « insère », le texte est collé tel quel, sans nettoyage. La casse, les accents et la ponctuation ne comptent pas. Un déclencheur prononcé au milieu d'une phrase n'est pas remplacé. Relu à chaque dictée. Menu : **Ouvrir les raccourcis vocaux**.
+Quand la dictée entière est un déclencheur, éventuellement précédé de « insère », le texte est collé tel quel, sans nettoyage. La casse, les accents et la ponctuation ne comptent pas. Un déclencheur prononcé au milieu d'une phrase n'est pas remplacé. Relu à chaque dictée. Aussi modifiable dans **Réglages… › Raccourcis vocaux**.
 
 ### Fiabilité : découpage, repli local, audio gardé
 
@@ -255,12 +273,18 @@ Quand la dictée entière est un déclencheur, éventuellement précédé de « 
 - **Délai adapté et nouvelle tentative :** la requête de transcription expire après `8 s + la moitié de la durée audio` (60 s au plus), puis est relancée une fois.
 - **Repli local** (`transcription.fallbackToLocal`) : si l'API reste injoignable, whisper.cpp prend le relais (pastille « API injoignable : transcription locale »), à condition d'être installé avec son modèle.
 - **Audio gardé :** si la dictée échoue malgré tout, l'audio va dans `~/.config/murmur/failed/` (dossier `700`, 5 fichiers au plus) et **Réessayer la dernière dictée échouée** le relance. Il est supprimé après une nouvelle tentative réussie.
-- **Collage dans le vide :** si aucun champ ne peut recevoir le texte (bureau, Stage Manager, Dock, Finder hors renommage), il reste dans le presse-papiers et la pastille affiche « Copié : ⌘V pour coller ». Dans le doute (apps Electron), Murmur colle. **Recoller la dernière dictée** recolle le dernier texte au curseur.
+- **Collage dans le vide :** si aucun champ ne peut recevoir le texte (bureau, Stage Manager, Dock, Finder hors renommage), il reste dans le presse-papiers et la pastille affiche « Copié : ⌘V pour coller ». Dans le doute (apps Electron), Murmur colle. **Recoller la dernière dictée** recolle le dernier texte au curseur, et **Recoller une dictée récente** propose les cinq derniers, gardés en mémoire seulement.
+- **Dictées enchaînées :** si tu changes d'app et recommences à dicter avant l'arrivée du premier texte, il n'est pas collé au mauvais endroit : il t'attend dans **Recoller une dictée récente**.
 - **Génériques inventés :** les « Sous-titrage Société Radio-Canada » et autres « Amara.org » que Whisper invente dans le silence sont retirés. « Merci d'avoir regardé » ou « Abonnez-vous » ne sont retirés que s'ils forment toute la transcription.
 
 ### Vitesse du modèle local
 
-whisper.cpp est rapide sur Apple Silicon. Sur un Mac Intel, il tourne uniquement sur le processeur. Sur un i5 quatre cœurs, un clip de 7 secondes avec le modèle `small` prend environ 9 à 11 s avec `"language"` fixé, et environ 20 s avec `"auto"`, qui ajoute une passe complète de 30 secondes. Pour accélérer :
+whisper.cpp est rapide sur Apple Silicon. Sur un Mac Intel, il tourne uniquement sur le processeur. Sur un i5 quatre cœurs, un clip de 7 secondes avec le modèle `small` prend environ 9 à 11 s avec `"language"` fixé, et environ 20 s avec `"auto"`, qui ajoute une passe complète de 30 secondes. Murmur l'allège de deux façons, sans rien à régler :
+
+- **Modèle gardé en mémoire** (`keepModelLoaded`) : il se charge pendant que tu parles et reste prêt 10 minutes, au lieu d'être relu à chaque phrase. Le serveur local n'écoute que sur ton Mac et s'arrête avec Murmur.
+- **Modèle compressé** (`compactModel`, Mac Intel) : fabriqué une fois au premier lancement (environ 260 Mo de plus sur le disque pour `small`). Mesuré sur une phrase de 3 secondes : environ 60 % de calcul en moins, texte identique.
+
+Pour accélérer encore :
 
 1. Fixe `"language"` sur la langue que tu parles vraiment (`"fr"` par défaut). C'est ce qui compte le plus.
 2. Mets `"greedy": true`.
@@ -270,7 +294,7 @@ whisper.cpp est rapide sur Apple Silicon. Sur un Mac Intel, il tourne uniquement
 
 ### 100 % hors ligne
 
-Mets `"transcription.provider": "local"` et `"cleanup.provider": "none"`. Laisser le nettoyage sur `auto` marche aussi hors ligne : quand l'appel réseau échoue, Murmur colle la transcription brute.
+Dans **Réglages…**, choisis « Ce Mac (hors ligne) » pour la transcription et « Sans IA » pour le nettoyage (`"transcription.provider": "local"`, `"cleanup.provider": "none"`). Le nettoyage de base reste actif. Décoche aussi la recherche de nouvelle version si tu ne veux aucune requête. Laisser le nettoyage sur `auto` marche aussi hors ligne : quand l'appel réseau échoue, le nettoyage de base prend le relais.
 
 ## Fonctionnement du raccourci
 
@@ -281,7 +305,8 @@ Mets `"transcription.provider": "local"` et `"cleanup.provider": "none"`. Laisse
 | Tap, tap | Lance une session mains libres (pastille 🔒 avec chrono, compte à rebours pendant la dernière minute) |
 | Tap pendant le mode mains libres | Arrête, transcrit, colle |
 | Échap pendant l'enregistrement | Jette l'enregistrement |
-| Échap pendant la transcription | Arrête whisper-cli ou la requête API en cours. Rien n'est collé. |
+| Maintien pendant une transcription | Enregistre la dictée suivante ; la précédente se termine et se colle d'abord |
+| Échap pendant la transcription | Annule toutes les dictées en attente. Rien n'est collé. |
 | Autre touche pendant le maintien d'un raccourci modificateur | Considéré comme un raccourci clavier (ex. ⌘ droit + C). L'enregistrement est jeté. |
 | Maintien d'Option droite sur une sélection, puis relâchement | Mode commande : la consigne dictée réécrit la sélection |
 
@@ -307,13 +332,18 @@ scripts/setup-signing.sh    crée l'identité de signature locale (une fois)
 scripts/download-model.sh   télécharge un modèle ggml
 Sources/Murmur/
   main.swift                point d'entrée + mode test --transcribe
-  AppDelegate.swift         barre de menus, ouverture à la connexion, autorisations
+  AppDelegate.swift         barre de menus, ouverture à la connexion, autorisations, nouvelle version
   HotkeyMonitor.swift       CGEventTap : maintien/relâchement du raccourci, Échap en écoute passive
   DictationController.swift machine à états : maintien / double tap mains libres / commande / Échap / arrêt auto,
-                            pipeline, morceaux, audio gardé (FailedAudio)
+                            file des dictées, morceaux, audio gardé (FailedAudio)
   AudioRecorder.swift       AVAudioEngine 16 kHz mono, découpage aux pauses, silences retirés, vumètre
   Transcriber.swift         whisper.cpp en sous-processus, API Whisper Groq/OpenAI, nouvelle tentative, repli local
   Cleaner.swift             nettoyage par LLM (Anthropic / OpenAI / Groq)
+  BasicCleaner.swift        nettoyage sans LLM : hésitations et bégaiements
+  WhisperServer.swift       modèle local gardé en mémoire, modèle compressé sur Mac Intel
+  Updates.swift             avis de nouvelle version
+  SettingsStore.swift       lecture et écriture des fichiers de réglages
+  SettingsWindow.swift      fenêtre Réglages
   TextInserter.swift        presse-papiers + Cmd-V ou frappes, restauration facultative du presse-papiers
   Pill.swift                pastille flottante non activante
   Config.swift              config.json, .env, journal

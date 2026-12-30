@@ -28,8 +28,7 @@ enum Cleaner {
                       vocabulary: Vocabulary = .empty,
                       appProfiles: Config.AppProfiles = Config.AppProfiles(),
                       app: AppContext? = nil) async throws -> String {
-        let provider = resolvedProvider(cfg, env: env)
-        if provider == "none" || transcript.isEmpty { return transcript }
+        if resolvedProvider(cfg, env: env) == "none" || transcript.isEmpty { return transcript }
 
         // Le dictionnaire et le profil d'application s'ajoutent au prompt, qu'il soit celui par
         // défaut ou celui de l'utilisateur. Les deux sections sont vides quand rien n'est configuré,
@@ -50,6 +49,24 @@ enum Cleaner {
             throw MurmurError("Sortie du nettoyage rejetée (vide ou bien plus longue que l'entrée)")
         }
         return cleaned
+    }
+
+    /// Nettoyage complet : le LLM s'il y en a un, sinon les règles sûres de BasicCleaner. Une panne du
+    /// LLM ne bloque jamais la dictée. Seule l'annulation remonte.
+    static func cleanOrFallback(_ transcript: String, cfg: Config, env: [String: String],
+                                vocabulary: Vocabulary, app: AppContext?) async throws -> String {
+        if resolvedProvider(cfg.cleanup, env: env) != "none" {
+            do {
+                return try await clean(transcript, cfg: cfg.cleanup, env: env,
+                                       vocabulary: cfg.vocabulary.useInCleanup ? vocabulary : .empty,
+                                       appProfiles: cfg.appProfiles, app: app)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                Log.write("Nettoyage par IA ignoré : \(error.localizedDescription)")
+            }
+        }
+        guard cfg.cleanup.basicCleanup else { return transcript }
+        return BasicCleaner.clean(transcript, language: cfg.transcription.language, keep: vocabulary.terms)
     }
 
     /// Un appel au LLM configuré, partagé par le nettoyage et le mode commande.

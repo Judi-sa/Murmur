@@ -22,8 +22,7 @@ if let i = args.firstIndex(of: "--transcribe"), i + 1 < args.count {
                 return
             }
             do {
-                var clean = try await Cleaner.clean(raw, cfg: config.cleanup, env: env,
-                                                    vocabulary: config.vocabulary.useInCleanup ? vocab : .empty)
+                var clean = try await Cleaner.cleanOrFallback(raw, cfg: config, env: env, vocabulary: vocab, app: nil)
                 clean = vocab.applyCorrections(Typography.fix(clean, language: config.transcription.language))
                 print("nettoyé (\(Cleaner.resolvedProvider(config.cleanup, env: env)), \(String(format: "%.2f", Date().timeIntervalSince(t1)))s): \(clean)")
             } catch {
@@ -33,6 +32,7 @@ if let i = args.firstIndex(of: "--transcribe"), i + 1 < args.count {
             print("erreur : \(error.localizedDescription)")
             exitCode = 1
         }
+        await WhisperServer.shared.stop()
         done.signal()
     }
     done.wait()

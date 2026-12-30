@@ -162,6 +162,8 @@ final class HotkeyMonitor {
             return pass
         }
 
+        if event.getIntegerValueField(.eventSourceUserData) == TextInserter.eventMark { return pass }
+
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 

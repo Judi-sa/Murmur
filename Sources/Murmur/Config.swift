@@ -16,6 +16,8 @@ enum Paths {
     /// Audio des dictées dont la transcription a échoué, gardé pour « Réessayer ».
     static let failedDir = configDir.appendingPathComponent("failed", isDirectory: true)
     static let modelsDir = configDir.appendingPathComponent("models", isDirectory: true)
+    /// Adresses du fichier de version et de la page de mise à jour, écrites par un installeur (facultatif).
+    static let updateFile = configDir.appendingPathComponent("update.json")
     static let logFile = home.appendingPathComponent("Library/Logs/Murmur.log")
 }
 
@@ -46,6 +48,8 @@ struct Config: Codable {
     var sounds = true
     /// Les transcriptions ne sont jamais écrites dans le journal, sauf si true.
     var logTranscripts = false
+    /// Vérifie une fois par jour si une nouvelle version existe. Rien n'est installé tout seul.
+    var checkForUpdates = true
 
     struct Transcription: Codable {
         /// "local" | "groq" | "openai" | "auto" (API si une clé existe, sinon local).
@@ -76,11 +80,20 @@ struct Config: Codable {
         /// API seulement : les longues dictées sont découpées aux pauses et envoyées pendant
         /// l'enregistrement. Au relâchement, il ne reste que le dernier morceau à transcrire.
         var streaming = true
+        /// Local : garde le modèle en mémoire entre deux dictées (whisper-server), au lieu de le
+        /// recharger à chaque phrase.
+        var keepModelLoaded = true
+        /// Minutes sans dictée locale avant de libérer cette mémoire.
+        var keepModelLoadedMinutes = 10.0
+        /// Local, Mac Intel : utilise une version compressée du modèle, plus rapide.
+        var compactModel = true
     }
 
     struct Cleanup: Codable {
         /// "auto" | "anthropic" | "openai" | "groq" | "none".
         var provider = "auto"
+        /// Sans LLM (aucune clé, "none", panne) : retire quand même les « euh » et les mots bégayés.
+        var basicCleanup = true
         var anthropicModel = "claude-haiku-4-5"
         var openaiModel = "gpt-4.1-mini"
         var groqModel = "openai/gpt-oss-20b"
@@ -221,6 +234,7 @@ extension Config {
         pill = try c.decodeIfPresent(Pill.self, forKey: .pill) ?? d.pill
         sounds = try c.decodeIfPresent(Bool.self, forKey: .sounds) ?? d.sounds
         logTranscripts = try c.decodeIfPresent(Bool.self, forKey: .logTranscripts) ?? d.logTranscripts
+        checkForUpdates = try c.decodeIfPresent(Bool.self, forKey: .checkForUpdates) ?? d.checkForUpdates
     }
 }
 
@@ -242,6 +256,9 @@ extension Config.Transcription {
         bilingualHint = try c.decodeIfPresent(Bool.self, forKey: .bilingualHint) ?? d.bilingualHint
         fallbackToLocal = try c.decodeIfPresent(Bool.self, forKey: .fallbackToLocal) ?? d.fallbackToLocal
         streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? d.streaming
+        keepModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .keepModelLoaded) ?? d.keepModelLoaded
+        keepModelLoadedMinutes = try c.decodeIfPresent(Double.self, forKey: .keepModelLoadedMinutes) ?? d.keepModelLoadedMinutes
+        compactModel = try c.decodeIfPresent(Bool.self, forKey: .compactModel) ?? d.compactModel
     }
 }
 
@@ -250,6 +267,7 @@ extension Config.Cleanup {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = Config.Cleanup()
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? d.provider
+        basicCleanup = try c.decodeIfPresent(Bool.self, forKey: .basicCleanup) ?? d.basicCleanup
         anthropicModel = try c.decodeIfPresent(String.self, forKey: .anthropicModel) ?? d.anthropicModel
         openaiModel = try c.decodeIfPresent(String.self, forKey: .openaiModel) ?? d.openaiModel
         groqModel = try c.decodeIfPresent(String.self, forKey: .groqModel) ?? d.groqModel
@@ -381,7 +399,7 @@ enum ConfigStore {
             # Dis le déclencheur seul (ou précédé de « insère ») : le texte est collé tel quel, sans nettoyage.
             # La casse, les accents et la ponctuation du déclencheur ne comptent pas. \\n = saut de ligne.
             # Le fichier est relu à chaque dictée : pas besoin de redémarrer.
-            # mon lien calendly => https://calendly.com/ton-lien
+            # mon lien de rendez-vous => https://cal.com/ton-lien
             # ma signature => Bien cordialement,\\nPrénom Nom
 
             """

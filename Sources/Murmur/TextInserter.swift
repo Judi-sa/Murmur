@@ -3,6 +3,10 @@ import Carbon.HIToolbox
 
 /// Insère le texte au curseur de l'app active, quelle qu'elle soit.
 enum TextInserter {
+    /// Marque les touches simulées par Murmur : l'écoute du clavier les ignore, sinon coller la
+    /// dictée précédente interromprait celle qui est en cours.
+    static let eventMark: Int64 = 0x4D55524D
+
     static func insert(_ text: String, cfg: Config.Insertion) {
         let pb = NSPasteboard.general
         let saved = cfg.restoreClipboard ? snapshot(pb) : nil
@@ -124,6 +128,7 @@ enum TextInserter {
         // Modificateurs explicites : un raccourci encore maintenu (ex. ctrl+option) ne perturbe pas le collage.
         down?.flags = .maskCommand
         up?.flags = .maskCommand
+        for e in [down, up] { e?.setIntegerValueField(.eventSourceUserData, value: eventMark) }
         down?.post(tap: .cghidEventTap)
         up?.post(tap: .cghidEventTap)
     }
@@ -140,6 +145,7 @@ enum TextInserter {
             for keyDown in [true, false] {
                 let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: keyDown)
                 e?.flags = []
+                e?.setIntegerValueField(.eventSourceUserData, value: eventMark)
                 e?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                 e?.post(tap: .cghidEventTap)
             }

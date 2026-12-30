@@ -12,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// à chaque affichage du menu principal serait du travail inutile à chaque clic.
     private let suggestionsMenu = NSMenu(title: "Suggestions de vocabulaire")
     private var hotkeyError: String?
+    /// Version plus récente repérée, affichée en tête du menu.
+    private var newVersion: String?
+    private var updateTimer: Timer?
 
     private var enabled: Bool {
         get { UserDefaults.standard.object(forKey: "enabled") as? Bool ?? true }
@@ -38,6 +41,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !granted { Log.write("Accès au micro refusé") }
         }
         if enabled { startMonitoring(prompt: true) }
+        CompactModel.prepare(config.transcription)
+        checkForUpdates()
+        // Vérifié toutes les heures, demandé au plus une fois par jour : un Mac en veille ne saute pas de jour.
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.checkForUpdates() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let done = DispatchSemaphore(value: 0)
+        Task.detached { await WhisperServer.shared.stop(); done.signal() }
+        _ = done.wait(timeout: .now() + 1)
+    }
+
+    // MARK: Nouvelle version
+
+    private func checkForUpdates() {
+        guard controller.config.checkForUpdates else {
+            newVersion = nil
+            return
+        }
+        let defaults = UserDefaults.standard
+        if let last = defaults.object(forKey: "lastUpdateCheck") as? Date,
+           (0..<86_400).contains(Date().timeIntervalSince(last)) {
+            // Déjà vérifié aujourd'hui : on garde ce qui avait été trouvé.
+            newVersion = defaults.string(forKey: "newVersion").flatMap { Updates.isNewer($0, than: Updates.current) ? $0 : nil }
+            return
+        }
+        Task { @MainActor [weak self] in
+            let found = await Updates.check()
+            guard let self else { return }
+            defaults.set(Date(), forKey: "lastUpdateCheck")
+            defaults.set(found, forKey: "newVersion")
+            self.newVersion = found
+            guard let found, defaults.string(forKey: "announcedVersion") != found, self.controller.state == .idle else { return }
+            // Une seule annonce par version ; ensuite, le menu suffit.
+            defaults.set(found, forKey: "announcedVersion")
+            Log.write("Nouvelle version disponible : \(found)")
+            self.controller.pill.flash(.notice("Murmur \(found) est disponible : vois le menu", symbol: "arrow.down.circle"), seconds: 4)
+        }
+    }
+
+    @objc private func openUpdatePage() {
+        if let url = UpdateSource.load().page { NSWorkspace.shared.open(url) }
     }
 
     // MARK: Hotkey
@@ -136,6 +181,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             status = "Maintiens \(cfg.hotkey) · \(sttText) · nettoyage : \(Cleaner.resolvedProvider(cfg.cleanup, env: env))"
         }
         menu.addItem(disabled(status))
+        if let newVersion {
+            menu.addItem(NSMenuItem(title: "Murmur \(newVersion) est disponible : mettre à jour…", action: #selector(openUpdatePage), keyEquivalent: ""))
+        }
         if enabled && hotkeyError == nil && !(AXIsProcessTrusted() && CGPreflightPostEventAccess()) {
             // Le raccourci marche (Surveillance de l'entrée) mais le collage échouera en silence.
             let warn = NSMenuItem(title: AXIsProcessTrusted()
@@ -158,6 +206,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let repaste = NSMenuItem(title: "Recoller la dernière dictée", action: #selector(repasteLast), keyEquivalent: "")
         repaste.isEnabled = controller.lastInsertedText != nil
         menu.addItem(repaste)
+        if controller.recentTexts.count > 1 {
+            let recent = NSMenuItem(title: "Recoller une dictée récente", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            sub.autoenablesItems = false
+            for text in controller.recentTexts {
+                let line = text.components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+                let item = NSMenuItem(title: line.count > 60 ? line.prefix(60) + "…" : line, action: #selector(repasteRecent(_:)), keyEquivalent: "")
+                item.representedObject = text
+                item.target = self
+                sub.addItem(item)
+            }
+            recent.submenu = sub
+            menu.addItem(recent)
+        }
         let failed = FailedAudio.all().count
         let retry = NSMenuItem(title: failed > 0 ? "Réessayer la dernière dictée échouée (\(failed) gardée\(failed > 1 ? "s" : ""))"
                                                  : "Réessayer la dernière dictée échouée",
@@ -169,12 +231,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let login = NSMenuItem(title: "Ouvrir à la connexion", action: #selector(toggleLogin), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
-        menu.addItem(NSMenuItem(title: "Ouvrir le fichier de réglages", action: #selector(openSettings), keyEquivalent: ","))
-        menu.addItem(NSMenuItem(title: "Ouvrir .env (clés API)", action: #selector(openEnv), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Ouvrir les raccourcis vocaux", action: #selector(openSnippets), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Recharger les réglages", action: #selector(reloadSettings), keyEquivalent: "r"))
+        menu.addItem(NSMenuItem(title: "Réglages…", action: #selector(openSettingsWindow), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "Autorisations…", action: #selector(openPermissions), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Afficher le journal", action: #selector(openLog), keyEquivalent: ""))
+        let files = NSMenu()
+        files.addItem(NSMenuItem(title: "Ouvrir le fichier de réglages", action: #selector(openSettings), keyEquivalent: ""))
+        files.addItem(NSMenuItem(title: "Ouvrir .env (clés API)", action: #selector(openEnv), keyEquivalent: ""))
+        files.addItem(NSMenuItem(title: "Ouvrir les raccourcis vocaux", action: #selector(openSnippets), keyEquivalent: ""))
+        files.addItem(NSMenuItem(title: "Recharger les réglages", action: #selector(reloadSettings), keyEquivalent: "r"))
+        files.addItem(NSMenuItem(title: "Afficher le journal", action: #selector(openLog), keyEquivalent: ""))
+        for item in files.items { item.target = self }
+        let advanced = NSMenuItem(title: "Fichiers avancés", action: nil, keyEquivalent: "")
+        advanced.submenu = files
+        menu.addItem(advanced)
         let suggestions = NSMenuItem(title: "Suggestions de vocabulaire", action: nil, keyEquivalent: "")
         suggestions.submenu = suggestionsMenu
         menu.addItem(suggestions)
@@ -187,6 +255,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openHistory() { HistoryWindowController.shared.show(config: controller.config) }
     @objc private func repasteLast() { controller.repasteLast() }
+    @objc private func repasteRecent(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { controller.repaste(text) }
+    }
+    @objc private func openSettingsWindow() {
+        SettingsWindowController.shared.show { [weak self] in self?.reloadSettings() }
+    }
     @objc private func retryFailed() { controller.retryLastFailed() }
 
     @objc private func openSnippets() {
@@ -196,7 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Une app de barre de menus n'a pas de menu Édition : sans lui, ⌘C, ⌘V, ⌘Z et ⌘A ne font
-    /// rien dans la fenêtre Historique. Le menu reste invisible, seuls ses raccourcis comptent.
+    /// rien dans les fenêtres Historique et Réglages. Le menu reste invisible, seuls ses raccourcis comptent.
     private func installEditMenu() {
         let main = NSMenu()
         let editItem = NSMenuItem()
@@ -225,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cfg = controller.config.history
         guard cfg.enabled else {
             menu.addItem(disabled("Historique désactivé"))
-            menu.addItem(disabled("Mets \"history\": { \"enabled\": true } dans config.json"))
+            menu.addItem(disabled("Mets \"history\": { \"enabled\": true } dans config.json, ou coche-le dans Réglages"))
             for item in menu.items where item.action != nil { item.target = self }
             return
         }
@@ -306,6 +380,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.applyConfig()
         Log.write("Réglages rechargés. raccourci=\(config.hotkey)")
         logVocabulary(config)
+        CompactModel.prepare(config.transcription)
+        checkForUpdates()
         if enabled { startMonitoring(prompt: false) }
         if let err { alert("Erreur de réglages", err) }
     }

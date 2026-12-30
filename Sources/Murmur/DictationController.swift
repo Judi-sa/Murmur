@@ -11,7 +11,10 @@ import Cocoa
 /// La touche de commande suit le même chemin (holding ▶ processing), sans mains libres : la
 /// parole y est une consigne qui réécrit le texte sélectionné.
 ///
-/// Échap annule depuis holding, handsFree ou processing.
+/// Une nouvelle dictée peut commencer pendant que la précédente est en traitement : `state` décrit
+/// l'enregistrement en cours, `jobs` les dictées en attente, livrées dans l'ordre où elles ont été dites.
+///
+/// Échap annule l'enregistrement en cours ; sans enregistrement, il annule les traitements.
 final class DictationController {
     enum State { case idle, holding, handsFree, processing }
 
@@ -20,7 +23,10 @@ final class DictationController {
     let pill = PillController()
     var onStateChange: ((State) -> Void)?
     /// Dernier texte livré, pour « Recoller la dernière dictée ».
-    private(set) var lastInsertedText: String?
+    var lastInsertedText: String? { recentTexts.first }
+    /// Les derniers textes livrés, le plus récent d'abord. En mémoire seulement.
+    private(set) var recentTexts: [String] = []
+    private static let maxRecent = 5
 
     private let recorder = AudioRecorder()
     private var pressedAt = Date.distantPast
@@ -28,8 +34,17 @@ final class DictationController {
     private var ignoreNextRelease = false
     private var tickTimer: Timer?
     private var startSoundWork: DispatchWorkItem?
-    private var pipeline: Task<Void, Never>?
+    private struct Job {
+        let id: Int
+        let isCommand: Bool
+        let task: Task<Void, Never>
+    }
+    /// Traitements en cours, du plus ancien au plus récent.
+    private var jobs: [Job] = []
     private var generation = 0
+    /// Message d'une dictée finie pendant qu'une autre s'enregistrait : affiché dès que possible.
+    private var pendingNotice: (mode: PillModel.Mode, seconds: Double)?
+    private var isRecording: Bool { state == .holding || state == .handsFree }
     /// L'app qui avait le focus quand l'enregistrement a commencé. Capturée là et pas à la fin,
     /// parce que la pastille et le collage peuvent déplacer le focus entre-temps.
     private var recordingApp: AppContext?
@@ -58,13 +73,18 @@ final class DictationController {
 
     func hotkeyPressed() {
         switch state {
-        case .idle:
+        case .processing where jobs.contains(where: \.isCommand):
+            // Une commande va remplacer la sélection : rien ne doit déplacer le curseur d'ici là.
+            ignoreNextRelease = true
+        case .idle, .processing:
             pressedAt = Date()
             startRecording(command: false)
+            // Micro indisponible : le relâchement à venir ne correspond à aucun enregistrement.
+            if !isRecording { ignoreNextRelease = true }
         case .handsFree:
             ignoreNextRelease = true
             finishRecording()
-        case .holding, .processing:
+        case .holding:
             ignoreNextRelease = true
         }
     }
@@ -122,11 +142,12 @@ final class DictationController {
         case .holding, .handsFree:
             discardRecording()
             pill.flash("Annulé")
+            if !jobs.isEmpty { restorePill(after: 1.6) }
             Log.write("Enregistrement annulé avec Échap")
         case .processing:
-            generation += 1
-            pipeline?.cancel()
-            pipeline = nil
+            jobs.forEach { $0.task.cancel() }
+            jobs = []
+            pendingNotice = nil
             setState(.idle)
             pill.flash("Annulé")
             Log.write("Transcription annulée avec Échap")
@@ -160,16 +181,11 @@ final class DictationController {
         let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
         let duration = Double(max(0, bytes - 44)) / 32_000
         let rec = AudioRecorder.Recording(url: url, tailURL: nil, tailHasSpeech: false, segments: 0)
-        isCommand = false
-        setState(.processing)
-        pill.show(.transcribing)
-        generation += 1
-        let gen = generation
         let cfg = config
         let app = MainActor.assumeIsolated { AppContext.capture() }
         Log.write("Nouvelle tentative sur \(url.lastPathComponent)")
-        pipeline = Task { [weak self] in
-            await self?.process(rec: rec, duration: duration, cfg: cfg, gen: gen, app: app, segments: [])
+        enqueue { controller, turn in
+            await controller.process(rec: rec, duration: duration, cfg: cfg, turn: turn, app: app, segments: [])
         }
     }
 
@@ -179,9 +195,70 @@ final class DictationController {
             pill.flash("Aucune dictée à recoller")
             return
         }
+        repaste(text)
+    }
+
+    func repaste(_ text: String) {
         // Laisse le menu se refermer et le focus revenir à l'app avant de coller.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.deliver(text, cfg: self?.config ?? Config())
+        }
+    }
+
+    // MARK: File des dictées
+
+    /// La place d'une dictée dans la file : son numéro, et la précédente, qu'elle ne double jamais.
+    struct Turn {
+        let id: Int
+        let previous: Task<Void, Never>?
+    }
+
+    private func enqueue(command: Bool = false, _ work: @escaping (DictationController, Turn) async -> Void) {
+        generation += 1
+        let turn = Turn(id: generation, previous: jobs.last?.task)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await work(self, turn)
+        }
+        jobs.append(Job(id: turn.id, isCommand: command, task: task))
+        setState(.processing)
+        pill.show(command ? .working("Réécriture") : .transcribing)
+    }
+
+    /// Hors enregistrement : l'état et la pastille suivent ce qui reste dans la file.
+    private func settle() {
+        if jobs.isEmpty {
+            setState(.idle)
+            pill.hide()
+        } else {
+            setState(.processing)
+            pill.show(.transcribing)
+        }
+        if let notice = pendingNotice {
+            pendingNotice = nil
+            announce(notice.mode, seconds: notice.seconds)
+        }
+    }
+
+    /// Message bref, sans jamais masquer un enregistrement en cours.
+    private func announce(_ mode: PillModel.Mode, seconds: Double) {
+        guard !isRecording else {
+            pendingNotice = (mode, seconds)
+            return
+        }
+        pill.flash(mode, seconds: seconds)
+        if !jobs.isEmpty { restorePill(after: seconds) }
+    }
+
+    private func announce(_ text: String, isError: Bool = false, seconds: Double = 1.6) {
+        announce(.message(text, isError: isError), seconds: seconds)
+    }
+
+    /// Après un message bref, réaffiche « Transcription » s'il reste une dictée en traitement.
+    private func restorePill(after seconds: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 0.05) { [weak self] in
+            guard let self, self.state == .processing, self.pill.model.mode == .hidden else { return }
+            self.pill.show(.transcribing)
         }
     }
 
@@ -198,9 +275,14 @@ final class DictationController {
             try recorder.start()
         } catch {
             Log.write("Erreur micro : \(error.localizedDescription)")
-            pill.flash("Micro indisponible", isError: true)
             isCommand = false
+            announce("Micro indisponible", isError: true)
             return
+        }
+        if provider == "local" {
+            // Le modèle se charge pendant que la personne parle : il est prêt quand elle se tait.
+            let cfg = config.transcription
+            Task { await WhisperServer.shared.warmUp(cfg) }
         }
         // NSWorkspace est une API AppKit : elle se lit sur le thread principal, où les événements
         // de raccourci arrivent déjà. assumeIsolated l'affirme sans différer la capture.
@@ -246,8 +328,7 @@ final class DictationController {
         selectionTask?.cancel()
         selectionTask = nil
         isCommand = false
-        setState(.idle)
-        pill.hide()
+        settle()
     }
 
     private func finishRecording() {
@@ -259,39 +340,37 @@ final class DictationController {
         guard let rec = recorder.stop() else {
             segments.forEach { $0.cancel() }
             isCommand = false
-            setState(.idle)
-            pill.hide()
+            settle()
             return
         }
         if duration < 0.25 || peak < config.silenceThresholdDb {
             segments.forEach { $0.cancel() }
             Self.remove(rec)
             isCommand = false
-            setState(.idle)
-            pill.flash("Aucune parole détectée")
+            settle()
+            announce("Aucune parole détectée")
             Log.write(String(format: "Enregistrement ignoré : %.2f s, pic %.1f dB", duration, peak))
             return
         }
         playSound("Pop")
-        setState(.processing)
-        generation += 1
-        let gen = generation
         let cfg = config
         let app = recordingApp
         if isCommand {
             isCommand = false
-            pill.show(.working("Réécriture"))
             // Maintien juste au-dessus du seuil : la lecture programmée n'a peut-être pas encore eu lieu.
             let selection = selectionTask ?? Task { @MainActor in await TextInserter.selectedText() }
             selectionTask = nil
-            pipeline = Task { [weak self] in
-                await self?.processCommand(rec: rec, selection: selection, cfg: cfg, gen: gen)
+            enqueue(command: true) { controller, turn in
+                await controller.processCommand(rec: rec, selection: selection, cfg: cfg, turn: turn)
             }
         } else {
-            pill.show(.transcribing)
-            pipeline = Task { [weak self] in
-                await self?.process(rec: rec, duration: duration, cfg: cfg, gen: gen, app: app, segments: segments)
+            enqueue { controller, turn in
+                await controller.process(rec: rec, duration: duration, cfg: cfg, turn: turn, app: app, segments: segments)
             }
+        }
+        if let notice = pendingNotice {
+            pendingNotice = nil
+            announce(notice.mode, seconds: notice.seconds)
         }
     }
 
@@ -319,14 +398,14 @@ final class DictationController {
 
     // MARK: Pipeline
 
-    private func process(rec: AudioRecorder.Recording, duration: TimeInterval, cfg: Config, gen: Int,
+    private func process(rec: AudioRecorder.Recording, duration: TimeInterval, cfg: Config, turn: Turn,
                          app: AppContext?, segments: [Task<String, Error>]) async {
         let env = Env.load()
         // Relu à chaque dictée, comme le .env : un terme ajouté s'applique sans redémarrer.
         let vocab = cfg.vocabulary.enabled ? Vocabulary.load() : .empty
         let transcriptionVocab = cfg.vocabulary.useInTranscription ? vocab : .empty
-        let onFallback: () async -> Void = { [weak self] in await self?.showFallback(gen) }
-        let onWait: (Double) async -> Void = { [weak self] in await self?.showWait($0, gen) }
+        let onFallback: () async -> Void = { [weak self] in await self?.showFallback(turn) }
+        let onWait: (Double) async -> Void = { [weak self] in await self?.showWait($0, turn) }
         let started = Date()
         do {
             let transcript: (text: String, provider: String)
@@ -342,7 +421,7 @@ final class DictationController {
             try Task.checkCancellation()
             guard !raw.isEmpty else {
                 Self.remove(rec)
-                await finish(gen) { $0.pill.flash("Aucune parole détectée") }
+                await finish(turn) { $0.announce("Aucune parole détectée") }
                 return
             }
 
@@ -356,16 +435,7 @@ final class DictationController {
                 if cfg.appProfiles.cleanupDisabled(for: app) {
                     Log.write("Nettoyage désactivé par le profil de \(app?.logLabel ?? "?")")
                 } else {
-                    do {
-                        text = try await Cleaner.clean(raw, cfg: cfg.cleanup, env: env,
-                                                       vocabulary: cfg.vocabulary.useInCleanup ? vocab : .empty,
-                                                       appProfiles: cfg.appProfiles, app: app)
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        if Task.isCancelled { throw CancellationError() }
-                        Log.write("Nettoyage ignoré, transcription brute utilisée : \(error.localizedDescription)")
-                    }
+                    text = try await Cleaner.cleanOrFallback(raw, cfg: cfg, env: env, vocabulary: vocab, app: app)
                 }
                 // Typographie d'abord, règles du dictionnaire ensuite : l'orthographe choisie par la
                 // personne a le dernier mot, même si le nettoyage l'a ignorée ou n'a pas tourné.
@@ -391,8 +461,8 @@ final class DictationController {
             Self.remove(rec)
 
             let output = cfg.insertion.trailingSpace ? text + " " : text
-            await finish(gen) { controller in
-                controller.deliver(output, cfg: cfg)
+            await finish(turn) { controller in
+                controller.deliver(output, cfg: cfg, dictatedIn: app)
             }
         } catch is CancellationError {
             // escapePressed a déjà réinitialisé l'état et l'interface.
@@ -404,7 +474,7 @@ final class DictationController {
             Log.write("Échec de la dictée : \(error.localizedDescription)")
             // L'audio est gardé : « Réessayer la dernière dictée échouée » le relancera.
             FailedAudio.keep(rec)
-            await finish(gen) { $0.pill.flash(Self.shortError(error) + " · menu › Réessayer", isError: true, seconds: 4) }
+            await finish(turn) { $0.announce(Self.shortError(error) + " · menu › Réessayer", isError: true, seconds: 4) }
         }
     }
 
@@ -439,21 +509,21 @@ final class DictationController {
     }
 
     private func processCommand(rec: AudioRecorder.Recording, selection: Task<String?, Never>,
-                                cfg: Config, gen: Int) async {
+                                cfg: Config, turn: Turn) async {
         defer { Self.remove(rec) }
         let env = Env.load()
         let vocab = cfg.vocabulary.enabled && cfg.vocabulary.useInTranscription ? Vocabulary.load() : .empty
         do {
             guard let selected = await selection.value else {
-                await finish(gen) { $0.pill.flash("Sélectionne d'abord un texte", isError: true, seconds: 2.5) }
+                await finish(turn) { $0.announce("Sélectionne d'abord un texte", isError: true, seconds: 2.5) }
                 return
             }
             let instruction = try await Transcriber.transcribe(rec.url, cfg: cfg.transcription, env: env,
                                                                vocabulary: vocab,
-                                                               onWait: { [weak self] in await self?.showWait($0, gen) }).text
+                                                               onWait: { [weak self] in await self?.showWait($0, turn) }).text
             try Task.checkCancellation()
             guard !instruction.isEmpty else {
-                await finish(gen) { $0.pill.flash("Aucune consigne entendue") }
+                await finish(turn) { $0.announce("Aucune consigne entendue") }
                 return
             }
             let started = Date()
@@ -463,35 +533,42 @@ final class DictationController {
             // Le contenu n'est jamais journalisé, seulement sa taille.
             Log.write(String(format: "Commande : %d → %d caractères en %.2f s", selected.count, rewritten.count,
                              Date().timeIntervalSince(started)))
-            await finish(gen) { controller in
-                controller.pill.hide()
+            await finish(turn) { controller in
                 // La sélection est toujours active dans l'app : le collage la remplace.
                 TextInserter.insert(rewritten, cfg: cfg.insertion)
-                controller.lastInsertedText = rewritten
+                controller.remember(rewritten)
             }
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
         } catch {
             Log.write("Échec de la commande : \(error.localizedDescription)")
-            await finish(gen) { $0.pill.flash(Self.shortError(error), isError: true, seconds: 3) }
+            await finish(turn) { $0.announce(Self.shortError(error), isError: true, seconds: 3) }
         }
     }
 
     @MainActor
-    private func showFallback(_ gen: Int) {
-        guard gen == generation, state == .processing else { return }
+    private func showFallback(_ turn: Turn) {
+        guard state == .processing, jobs.contains(where: { $0.id == turn.id }) else { return }
         pill.show(.working("API injoignable : transcription locale"))
     }
 
     @MainActor
-    private func showWait(_ seconds: Double, _ gen: Int) {
-        guard gen == generation, state == .processing else { return }
+    private func showWait(_ seconds: Double, _ turn: Turn) {
+        guard state == .processing, jobs.contains(where: { $0.id == turn.id }) else { return }
         pill.show(.working("Limite de l'API : reprise dans \(Int(seconds.rounded(.up))) s"))
     }
 
     /// Colle le texte, ou le laisse dans le presse-papiers quand aucun champ ne peut le recevoir.
-    private func deliver(_ text: String, cfg: Config) {
-        lastInsertedText = text
+    /// `dictatedIn` : l'app où la dictée a été dite.
+    private func deliver(_ text: String, cfg: Config, dictatedIn: AppContext? = nil) {
+        remember(text)
+        if isRecording, let dictatedIn, !dictatedIn.bundleID.isEmpty,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier != dictatedIn.bundleID {
+            // La personne dicte déjà la suite dans une autre app : coller ici mélangerait les deux.
+            announce(.notice("Dictée précédente gardée : menu › Recoller", symbol: "tray.and.arrow.down"), seconds: 4)
+            Log.write("App changée pendant une nouvelle dictée : texte précédent gardé dans le menu")
+            return
+        }
         let trusted = AXIsProcessTrusted()
         let canPost = CGPreflightPostEventAccess()
         if !trusted || !canPost {
@@ -499,25 +576,32 @@ final class DictationController {
             // macOS jette le ⌘V simulé sans erreur : le texte n'arriverait nulle part.
             TextInserter.copyOnly(text)
             if !canPost { CGRequestPostEventAccess() }
-            pill.flash(.notice(trusted ? "Envoi de touches bloqué, vois le menu : ⌘V pour coller"
+            announce(.notice(trusted ? "Envoi de touches bloqué, vois le menu : ⌘V pour coller"
                                        : "Accessibilité à cocher : ⌘V pour coller", symbol: "lock.fill"), seconds: 4)
             Log.write("Collage impossible (accessibilité \(trusted ? "oui" : "non"), envoi de touches \(canPost ? "oui" : "non")) : dictée copiée dans le presse-papiers")
         } else if TextInserter.hasTextTarget() {
-            pill.hide()
             TextInserter.insert(text, cfg: cfg.insertion)
         } else {
             TextInserter.copyOnly(text)
-            pill.flash(.notice("Copié : ⌘V pour coller", symbol: "doc.on.clipboard"), seconds: 3)
+            announce(.notice("Copié : ⌘V pour coller", symbol: "doc.on.clipboard"), seconds: 3)
             Log.write("Aucun champ de texte actif : dictée copiée dans le presse-papiers")
         }
     }
 
-    /// Exécute `body` sur le thread principal seulement si ce traitement n'a pas été annulé ou remplacé.
+    private func remember(_ text: String) {
+        recentTexts.removeAll { $0 == text }
+        recentTexts.insert(text, at: 0)
+        recentTexts = Array(recentTexts.prefix(Self.maxRecent))
+    }
+
+    /// Termine un traitement sur le thread principal : attend que la dictée précédente soit livrée,
+    /// puis exécute `body`, sauf si ce traitement a été annulé entre-temps.
     @MainActor
-    private func finish(_ gen: Int, _ body: (DictationController) -> Void) {
-        guard gen == generation, state == .processing else { return }
-        pipeline = nil
-        setState(.idle)
+    private func finish(_ turn: Turn, _ body: (DictationController) -> Void) async {
+        await turn.previous?.value
+        guard let i = jobs.firstIndex(where: { $0.id == turn.id }) else { return }
+        jobs.remove(at: i)
+        if !isRecording { settle() }
         body(self)
     }
 

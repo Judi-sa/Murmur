@@ -190,10 +190,34 @@ enum Transcriber {
         return nil
     }
 
+    static func threadCount(_ cfg: Config.Transcription) -> Int {
+        cfg.threads > 0 ? cfg.threads : max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
+    }
+
+    /// Le modèle réellement utilisé : sa version compressée quand elle existe et qu'elle aide.
     static func modelPath(_ cfg: Config.Transcription) -> String {
+        let original = originalModelPath(cfg)
+        let compact = CompactModel.path(for: original)
+        return cfg.compactModel && CompactModel.useful && FileManager.default.fileExists(atPath: compact) ? compact : original
+    }
+
+    static func originalModelPath(_ cfg: Config.Transcription) -> String {
         let m = cfg.localModel
         if m.hasPrefix("/") || m.hasPrefix("~") { return (m as NSString).expandingTildeInPath }
         return Paths.modelsDir.appendingPathComponent("ggml-\(m).bin").path
+    }
+
+    /// Whisper encode toujours une fenêtre de 30 s (1500 trames). La réduire à la durée du clip
+    /// rend les dictées courtes plusieurs fois plus rapides sur CPU. 16 kHz mono 16 bits = 32 ko/s.
+    /// nil = fenêtre complète.
+    private static func audioContext(_ wav: URL, cfg: Config.Transcription) -> Int? {
+        guard cfg.shrinkAudioContext else { return nil }
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: wav.path)[.size] as? Int) ?? 0
+        let seconds = Double(max(0, bytes - 44)) / 32_000
+        guard seconds < 28 else { return nil }
+        // Marge généreuse : une fenêtre trop serrée fait sauter le début du clip.
+        let frames = Int(((seconds * 1.5 + 5) * 50 / 64).rounded(.up)) * 64
+        return min(1500, max(256, frames))
     }
 
     private static func local(_ wav: URL, cfg: Config.Transcription, prompt: String) async throws -> String {
@@ -204,21 +228,19 @@ enum Transcriber {
         guard FileManager.default.fileExists(atPath: model) else {
             throw MurmurError("Modèle absent : \(model). Lance scripts/download-model.sh \(cfg.localModel)")
         }
-        let threads = cfg.threads > 0 ? cfg.threads : max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
-        var args = ["-m", model, "-f", wav.path, "-nt", "-np", "-l", cfg.language, "-t", String(threads)]
-        if !prompt.isEmpty { args += ["--prompt", prompt] }
-        if cfg.greedy { args += ["-bs", "1", "-bo", "1"] }
-        // Whisper encode toujours une fenêtre de 30 s (1500 trames). La réduire à la durée du clip
-        // rend les dictées courtes plusieurs fois plus rapides sur CPU. 16 kHz mono 16 bits = 32 ko/s.
-        if cfg.shrinkAudioContext {
-            let bytes = (try? FileManager.default.attributesOfItem(atPath: wav.path)[.size] as? Int) ?? 0
-            let seconds = Double(max(0, bytes - 44)) / 32_000
-            if seconds < 28 {
-                // Marge généreuse : une fenêtre trop serrée fait sauter le début du clip.
-                let frames = Int(((seconds * 1.5 + 5) * 50 / 64).rounded(.up)) * 64
-                args += ["-ac", String(min(1500, max(256, frames)))]
+        let context = audioContext(wav, cfg: cfg)
+        if WhisperServer.binary(cfg) != nil {
+            do {
+                return try await WhisperServer.shared.transcribe(wav, cfg: cfg, prompt: prompt, audioContext: context)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                Log.write("Modèle en mémoire indisponible (\(error.localizedDescription)), passage à whisper-cli")
             }
         }
+        var args = ["-m", model, "-f", wav.path, "-nt", "-np", "-l", cfg.language, "-t", String(threadCount(cfg))]
+        if !prompt.isEmpty { args += ["--prompt", prompt] }
+        if cfg.greedy { args += ["-bs", "1", "-bo", "1"] }
+        if let context { args += ["-ac", String(context)] }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: bin)
@@ -258,19 +280,10 @@ enum Transcriber {
     // MARK: Groq / OpenAI (endpoint multipart compatible OpenAI)
 
     private static func api(_ wav: URL, endpoint: String, key: String, model: String, cfg: Config.Transcription, prompt: String) async throws -> String {
-        let boundary = "murmur-\(UUID().uuidString)"
-        var body = Data()
-        func field(_ name: String, _ value: String) {
-            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".data(using: .utf8)!)
-        }
-        field("model", model)
-        field("response_format", "json")
-        field("temperature", "0")
-        if cfg.language != "auto" { field("language", cfg.language) }
-        if !prompt.isEmpty { field("prompt", prompt) }
-        body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
-        body.append(try Data(contentsOf: wav))
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        var fields = [("model", model), ("response_format", "json"), ("temperature", "0")]
+        if cfg.language != "auto" { fields.append(("language", cfg.language)) }
+        if !prompt.isEmpty { fields.append(("prompt", prompt)) }
+        let (contentType, body) = Multipart.body(fields: fields, wav: try Data(contentsOf: wav))
 
         // Délai proportionnel à la durée : une dictée de 5 s qui n'a pas répondu en 10 s est
         // bloquée, inutile d'attendre une minute avant de réessayer. 16 kHz mono 16 bits = 32 ko/s.
@@ -278,7 +291,7 @@ enum Transcriber {
         var req = URLRequest(url: URL(string: endpoint)!, timeoutInterval: min(60, 8 + seconds * 0.5))
         req.httpMethod = "POST"
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
         let json = try await HTTP.json(req)
